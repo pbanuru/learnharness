@@ -22,6 +22,7 @@ function appWindow() {
 	const opened: string[] = [];
 	const logged: string[] = [];
 	let openHandler: OpenHandler | undefined;
+	let check: (wc: unknown, permission: string, origin: string) => boolean;
 	class FakeWebContents extends EventEmitter {
 		setWindowOpenHandler(handler: OpenHandler) { openHandler = handler; }
 		send() {}
@@ -42,7 +43,7 @@ function appWindow() {
 		app, BrowserWindow: FakeWindow,
 		Menu: { buildFromTemplate: (value: unknown) => value, setApplicationMenu() {} },
 		ipcMain: { on() {}, handle() {} },
-		session: { defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler() {} } },
+		session: { defaultSession: { setPermissionRequestHandler() {}, setPermissionCheckHandler(handler: typeof check) { check = handler; } } },
 		shell: { openExternal: async (target: string) => { opened.push(target); } },
 	};
 	const context = createContext({
@@ -62,7 +63,7 @@ function appWindow() {
 		win.webContents.emit("will-navigate", { preventDefault: () => { prevented = true; } }, target);
 		return prevented;
 	};
-	return { opened, logged, navigate, openWindow: (target: string) => openHandler!({ url: target }) };
+	return { opened, logged, navigate, allowsMedia: (origin: string) => check(win, "media", origin), openWindow: (target: string) => openHandler!({ url: target }) };
 }
 
 const allowed = ["https://en.wikipedia.org/wiki/Entropy", "http://example.com/paper", "mailto:teacher@example.com"];
@@ -105,4 +106,14 @@ describe("links leaving the app window", () => {
 		assert.match(lines[0]!, /scheme smb:/);
 		assert.ok(!lines[0]!.includes("attacker.example"));
 	});
+});
+
+
+it("only the desktop server's own origin can enumerate microphone inputs", () => {
+	const w = appWindow();
+	assert.equal(w.allowsMedia(appUrl + "/"), true);
+	assert.equal(w.allowsMedia(appUrl), true);
+	for (const target of ["http://127.0.0.1:9001/", "http://localhost:9000/", appUrl + "/other", "https://example.org/"]) {
+		assert.equal(w.allowsMedia(target), false);
+	}
 });

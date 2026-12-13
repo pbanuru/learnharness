@@ -386,6 +386,11 @@ function createWindow(url, beforeLoad) {
 		callback(fromOwnOrigin(requestOrigin, permission));
 	});
 	session.defaultSession.setPermissionCheckHandler((_wc, permission, origin) => {
+		// Chromium's media permission check serializes the origin with a
+		// trailing slash. Match only this window's exact loopback origin.
+		if (localMac && permission === "media" && origin === allowedOrigin() + "/") {
+			return fromOwnOrigin(allowedOrigin(), permission);
+		}
 		return fromOwnOrigin(origin, permission);
 	});
 

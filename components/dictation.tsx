@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2Icon, MicIcon } from "lucide-react";
 import { useSettingsDialog } from "@/components/settings/settings-dialog";
+import { keepScarlettReady, scarlettInput } from "./dictation-input";
 import { Hint } from "@/components/ui/hint";
 import { DICTATION_SAMPLE_RATE } from "@/src/core";
 import { useDictationLanguage } from "@/components/dictation-preference";
@@ -18,7 +19,7 @@ export { DICTATION_KEYLESS, WARM_TOKEN_TTL_MS, createWarmMinter, type WarmMinter
  * Preserve the warmed audio graph and the owner's meter tuning. */
 const METER_FLOOR_DB = -50;
 const METER_CEILING_DB = -10;
-export const METER_TICK_MS = 60;
+export const METER_TICK_MS = 30;
 export const METER_CELLS = 48;
 export const DEEPGRAM_KEY_ID = "DEEPGRAM_API_KEY";
 export const DICTATION_ACTIVE_ELSEWHERE = "Dictation is active elsewhere";
@@ -53,7 +54,12 @@ function registerController(id: symbol, controller: { primary: boolean; toggle: 
 let sharedCtx: AudioContext | null = null;
 let workletModule: Promise<void> | null = null;
 function ensureAudioGraph(): { ctx: AudioContext; module: Promise<void> } {
-	if (!sharedCtx) sharedCtx = new AudioContext({ sampleRate: DICTATION_SAMPLE_RATE });
+	if (!sharedCtx) sharedCtx = new AudioContext({
+		sampleRate: DICTATION_SAMPLE_RATE,
+		// Capture has no audible output. Keep the audio graph independent
+		// of the Mac's current Bluetooth playback device.
+		...(process.env.LH_LOCAL_MAC === "1" ? { sinkId: { type: "none" } } : {}),
+	});
 	if (!workletModule) {
 		workletModule = sharedCtx.audioWorklet.addModule("/worklets/pcm-capture.js").catch((error: unknown) => {
 			workletModule = null;
@@ -166,6 +172,11 @@ export function useDictation({ append, destination = "primary", disabled = false
 	const appendPendingRef = useRef(false);
 	const selectedRef = useRef(selectedEngine);
 	selectedRef.current = selectedEngine;
+	// Only the primary recorder primes the USB interface. No audio input
+	// is opened until the user starts dictation.
+	useEffect(() => {
+		if (process.env.LH_LOCAL_MAC === "1" && primary && selectedEngine) return keepScarlettReady();
+	}, [primary, selectedEngine]);
 	// Warm only the selected streaming engine, not every mounted input.
 	useEffect(() => { if (selectedEngine === "deepgram") warmDeepgram(); }, [selectedEngine]);
 	useEffect(() => { if (phaseRef.current === "idle") { setError(null); setSetupRow(null); } }, [selectedEngine]);
@@ -250,16 +261,21 @@ export function useDictation({ append, destination = "primary", disabled = false
 		destinationRef.current = target; setDestinationId(target.id);
 		recordingOwner = owner; recordingTarget = target.append; setDictationActive(true);
 		setError(null); setSetupRow(null); appendFailureRef.current = null;
+		levelRef.current = 0;
 		setPhase("connecting");
 		const gen = ++genRef.current;
 		const controller = new AbortController();
 		controllerRef.current = controller;
 		try {
-			const config = await confirmRecordingConfig();
+			const localMic = process.env.LH_LOCAL_MAC === "1";
+			const [config, input] = await Promise.all([
+				confirmRecordingConfig(),
+				localMic ? scarlettInput(navigator.mediaDevices) : { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+			]);
 			if (gen !== genRef.current) return;
 			if (!config) throw new DictationSetupError("Choose a dictation engine in Settings.", "dictation");
 			const session = await startDictationSession(config, {
-				ready: () => { if (gen === genRef.current && phaseRef.current === "connecting") setPhase("recording"); },
+				ready: () => { if (!localMic && gen === genRef.current && phaseRef.current === "connecting") setPhase("recording"); },
 				limit: () => { if (gen === genRef.current) stop(); },
 			}, controller.signal);
 			if (gen !== genRef.current) { session.cancel(); return; }
@@ -269,20 +285,38 @@ export function useDictation({ append, destination = "primary", disabled = false
 			}, error => {
 				if (gen === genRef.current) cleanup(error instanceof DictationTransportError ? error.transcript : "", { error });
 			});
-			const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+			const { ctx, module } = ensureAudioGraph();
+			// Load the worklet while the device opens. Mark rejections handled
+			// even if the same recording ends before the mic becomes available.
+			const graphReady = Promise.all([module, ctx.state === "suspended" ? ctx.resume() : undefined]);
+			void graphReady.catch(() => {});
+			const stream = await navigator.mediaDevices.getUserMedia({ audio: input });
 			if (gen !== genRef.current) { for (const track of stream.getTracks()) track.stop(); return; }
 			streamRef.current = stream;
-			const { ctx, module } = ensureAudioGraph();
-			await module;
-			if (ctx.state === "suspended") await ctx.resume();
+			const track = stream.getAudioTracks?.()[0];
+			if (localMic && track) {
+				track.onended = () => {
+					if (gen === genRef.current && phaseRef.current !== "stopping") {
+						cleanup("", { error: new Error("Scarlett Solo disconnected. Reconnect it to dictate.") });
+					}
+				};
+			}
+			await graphReady;
 			if (gen !== genRef.current) return;
-			const worklet = new AudioWorkletNode(ctx, "pcm-capture");
+			const worklet = new AudioWorkletNode(ctx, "pcm-capture", localMic
+				? { channelCount: 1, channelCountMode: "explicit", channelInterpretation: "speakers" }
+				: undefined);
 			workletRef.current = worklet;
 			worklet.port.onmessage = (event) => {
 				if (gen !== genRef.current) return;
 				const msg = event.data as { type: string; rms?: number; buffer?: Int16Array | ArrayBuffer };
 				if (msg.type === "flushed") flushRef.current?.();
-				else if (msg.type === "level") levelRef.current = msg.rms ?? 0;
+				else if (msg.type === "level") {
+					levelRef.current = msg.rms ?? 0;
+					// Chromium can supply zero-filled render quanta before the
+					// first device samples. Only the indicator waits, never the audio.
+					if (localMic && phaseRef.current === "connecting" && levelRef.current > 0) setPhase("recording");
+				}
 				else if (msg.type === "audio" && msg.buffer) session.push(msg.buffer instanceof Int16Array ? msg.buffer : new Int16Array(msg.buffer));
 			};
 			const source = ctx.createMediaStreamSource(stream);
@@ -340,9 +374,11 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 	useEffect(() => {
 		if (!active) return;
 		setLevels(new Array(METER_CELLS).fill(0));
-		const id = setInterval(() => setLevels(ring => [...ring.slice(1), rmsToMeter(levelRef.current)]), METER_TICK_MS);
+		const tick = () => setLevels(ring => [...ring.slice(1), rmsToMeter(levelRef.current)]);
+		if (phase === "recording") tick();
+		const id = setInterval(tick, METER_TICK_MS);
 		return () => clearInterval(id);
-	}, [active, levelRef]);
+	}, [active, levelRef, phase]);
 	useEffect(() => {
 		if (!active) return;
 		const el = meterRef.current;
@@ -369,7 +405,8 @@ export function DictationBar({ dictation, disabled = false }: { dictation: Dicta
 				{phase === "stopping" ? <Loader2Icon className="size-3.5 animate-spin" /> : <MicIcon className="size-3.5" />}Stop
 			</button>
 		</Hint>
-		<span className="size-1.5 shrink-0 animate-pulse rounded-full bg-destructive" aria-hidden />
+		{phase === "connecting" ? <span role="status" className="shrink-0 text-xs text-muted-foreground">Starting mic…</span>
+			: phase === "recording" && <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-destructive" aria-hidden />}
 		<div ref={meterRef} className="flex h-4 min-w-0 flex-1 items-center gap-[2px]" data-testid="dictation-meter">
 			{levels.slice(-cellCount).map((v, i) => <span key={i} className="min-w-0 flex-1 rounded-full bg-foreground/40" style={{ height: `${2 + Math.round(v * 14)}px` }} />)}
 		</div>

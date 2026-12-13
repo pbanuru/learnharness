@@ -94,7 +94,7 @@ async function fixture(language: "pl" | "en" = "pl", delayedRead?: Promise<Respo
 		fetch: async (url: string, init?: RequestInit) => {
 			if (url === "/api/stt/token") return Response.json({ token: "test-token" });
 			if (url === "/api/stt/local") return Response.json({ model: { state: "ready" } });
-			if (url === "/api/keys") return Response.json({ keys: [{ id: "OPENAI_API_KEY", present: true }, { id: "GROQ_API_KEY", present: true }] });
+			if (url === "/api/keys") return Response.json({ macGroq: true, keys: [{ id: "OPENAI_API_KEY", present: true }, { id: "GROQ_API_KEY", present: true }] });
 			if (url.startsWith("/api/stt/transcribe/")) {
 				state.uploads.push({ url, init: init! });
 				return state.batch.promise;
@@ -506,4 +506,52 @@ test("microphone permission resolving after unmount immediately stops the late s
 	assert.equal(f.state.stops, 1);
 	assert.equal(Socket.all.length, 0);
 	assert.equal(isDictationActive(), false);
+});
+
+test("a fresh Groq recording waits for input, keeps the first words and clears the previous meter", async (t) => {
+	const old = process.env.LH_LOCAL_MAC;
+	process.env.LH_LOCAL_MAC = "1";
+	t.after(() => { if (old === undefined) delete process.env.LH_LOCAL_MAC; else process.env.LH_LOCAL_MAC = old; });
+	const f = await fixture();
+	f.state.record.dictation = { engine: "groq" };
+	await f.mount();
+	const devices = navigator.mediaDevices;
+	const acquire = devices.getUserMedia;
+	let connected = true;
+	devices.enumerateDevices = async () => [
+		{ kind: "audioinput", deviceId: "default", label: "Default - AirPods" },
+		{ kind: "audiooutput", deviceId: "other", label: "Scarlett Solo USB" },
+		...(connected ? [{ kind: "audioinput", deviceId: "usb-in", label: "Scarlett Solo USB" }] : []),
+	] as MediaDeviceInfo[];
+	devices.getUserMedia = async (opts) => {
+		assert.deepEqual((opts?.audio as MediaTrackConstraints).deviceId, { exact: "usb-in" });
+		return acquire.call(devices, opts);
+	};
+	const toggle = () => act(async () => { window.dispatchEvent(new CustomEvent("lh:kbd-toggle-dictation")); });
+	await toggle();
+	assert.equal(f.dictation.phase, "connecting");
+	const worklet = Worklet.current;
+	const level = (rms: number) => worklet.port.onmessage({ data: { type: "level", rms } });
+	await act(async () => level(0));
+	assert.equal(f.dictation.phase, "connecting");
+	await act(async () => level(0.015));
+	assert.equal(f.dictation.phase, "recording");
+	worklet.audio(new Int16Array([80, -90, 70]));
+	await toggle();
+	assert.equal(f.state.stops, 1);
+	assert.deepEqual([...new Int16Array((f.state.uploads[0]!.init.body as Uint8Array).buffer)], [80, -90, 70, 9]);
+	await act(async () => { f.state.batch.resolve(Response.json({ text: "first words" })); });
+	assert.deepEqual(f.state.appends, ["first words"]);
+	await toggle();
+	await act(async () => level(0.5));
+	assert.equal(f.dictation.phase, "connecting");
+	assert.equal(f.dictation.levelRef.current, 0);
+	await act(async () => { f.dictation.cancel(); });
+	assert.equal(f.state.stops, 2);
+	assert.equal(f.state.uploads.length, 1);
+	connected = false;
+	await toggle();
+	assert.equal(f.state.captures, 2);
+	assert.equal(f.dictation.phase, "idle");
+	assert.match(f.dictation.error ?? "", /Scarlett/);
 });
