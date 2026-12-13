@@ -117,9 +117,44 @@ test("file read/write failures are sanitized and cannot leak credential or path 
 	} finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
-test("desktop wiring uses only the private JSON path, with no Electron safeStorage dependency", async () => {
-	const main = await fs.readFile(new URL("../electron/main.cjs", import.meta.url), "utf8");
-	const auth = await fs.readFile(new URL("../electron/chatgpt.cjs", import.meta.url), "utf8");
-	assert.match(main, /store: fileStore\(path\.join\(app\.getPath\("userData"\), "chatgpt-credentials\.json"\)\)/);
-	assert.doesNotMatch(main + auth, /safeStorage|encryptedStore|chatgpt-credentials\.enc\.json/);
+const { macChatGPTStore } = require("../electron/mac-chatgpt-store.cjs");
+const mockKeychain = {
+	async isAsyncEncryptionAvailable() { return true; },
+	async encryptStringAsync(value: string) { return Buffer.from(value); },
+	async decryptStringAsync(buf: Buffer) { return { result: buf.toString(), shouldReEncrypt: false }; },
+};
+
+test("Mac import is opt-in, verifies decryption before replacement and protects refreshed credentials", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "lh-mac-"));
+	const file = path.join(dir, "chatgpt-credentials.json");
+	const saved = { ...initial(), activeId: "A", registrations: [account("A", "first")], allowBackgroundUse: false };
+	try {
+		await fileStore(file).write(saved);
+		const original = await fs.readFile(file);
+		const ordinary = macChatGPTStore(file, mockKeychain);
+		await assert.rejects(ordinary.read(), /storage/);
+		const blocked = macChatGPTStore(file, { ...mockKeychain, async decryptStringAsync() { throw Error("denied"); } }, true);
+		await assert.rejects(blocked.read(), /storage/);
+		assert.deepEqual(await fs.readFile(file), original);
+		assert.deepEqual(await fs.readdir(dir), ["chatgpt-credentials.json"]);
+		assert.deepEqual(await macChatGPTStore(file, mockKeychain, true).read(), saved);
+		assert.deepEqual(await ordinary.read(), saved);
+		assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+		const next = { ...saved, activeId: "B", registrations: [account("B", "second")] };
+		await ordinary.write(next);
+		const encrypted = await fs.readFile(file, "utf8");
+		assert.doesNotMatch(encrypted, /scratch-|@example|refreshToken|accessToken/);
+		assert.deepEqual(await macChatGPTStore(file, mockKeychain).read(), next);
+		const locked = macChatGPTStore(file, { ...mockKeychain, async isAsyncEncryptionAvailable() { return false; } });
+		await assert.rejects(locked.read(), /storage/);
+		await assert.rejects(locked.write(saved), /storage/);
+		assert.equal(await fs.readFile(file, "utf8"), encrypted);
+		const corrupted = JSON.parse(encrypted);
+		const body = Buffer.from(corrupted.body, "base64");
+		body.writeUInt8(body.readUInt8(0) ^ 1, 0);
+		corrupted.body = body.toString("base64");
+		await fs.writeFile(file, JSON.stringify(corrupted));
+		await assert.rejects(ordinary.read(), /storage/);
+		assert.equal(await fs.readFile(file, "utf8"), JSON.stringify(corrupted));
+	} finally { await fs.rm(dir, { recursive: true, force: true }); }
 });

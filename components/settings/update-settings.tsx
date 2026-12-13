@@ -89,6 +89,7 @@ export function UpdateSettings({
 				hint={
 					<>
 						{status && <span className="block" role="status" data-testid="update-status">{status}</span>}
+						{process.env.LH_LOCAL_MAC === "1" && state?.status === "disabled" && <span className="block">Local build with Keychain protection for ChatGPT. Updates require a new local build.</span>}
 						{active && <span className="block">{MANUAL_UPDATE_HINT}</span>}
 						{releaseNotes && <a href={releaseNotes} target="_blank" rel="noopener noreferrer" className="underline-offset-2 hover:text-foreground hover:underline" data-testid="release-notes">Release notes</a>}
 					</>

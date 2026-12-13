@@ -44,14 +44,10 @@ const path = require("node:path");
 // renderer owns the number; this is the IPC widen target).
 const SIDEBAR_AUTOCLOSE = 928;
 
-const PRODUCT_NAME = "LearnHarness";
+const localMac = process.platform === "darwin" && app.isPackaged && !process.env.LH_DEV_URL;
+const PRODUCT_NAME = localMac ? "LearnHarness Local" : "LearnHarness";
 
-// APP NAME → userData (owner, 2026-10-10): the Application Support dir is
-// exactly "LearnHarness" in dev AND packaged. Packaged Electron would
-// otherwise derive it from package.json "name" (now lowercase
-// "learnharness"), and productName metadata alone doesn't reach app.name.
-// Must run before the LH_DEV_URL suffix below — dev becomes
-// "LearnHarness-dev".
+// Keep the signed local profile separate from upstream and dev copies.
 app.setName(PRODUCT_NAME);
 const AUTH_FILE = () => path.join(app.getPath("userData"), "auth.json");
 const DATA_DIR = () => path.join(app.getPath("userData"), "data");
@@ -538,6 +534,11 @@ function installUpdateNow() {
 }
 
 function setupAutoUpdater() {
+	// The upstream channel cannot update a locally signed Keychain build.
+	if (localMac) {
+		reportUpdateStatus("disabled");
+		return;
+	}
 	if (!app.isPackaged) {
 		log("auto-update: dev build — updater disabled");
 		reportUpdateStatus("disabled");
@@ -638,7 +639,7 @@ function installMenu() {
 			submenu: [
 				{ role: "about" },
 				// Manual checks report their result in Settings → General.
-				{ label: "Check for Updates…", click: () => checkForUpdatesFromMenu() },
+				...localMac ? [] : [{ label: "Check for Updates…", click: () => checkForUpdatesFromMenu() }],
 				{ type: "separator" },
 				{ role: "hide" },
 				{ role: "hideOthers" },
@@ -717,8 +718,13 @@ async function main() {
 		session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ["<all_urls>"] }, (details, callback) => {
 			callback({ requestHeaders: desktopAPIHeaders(details, ownedOrigin, desktopAPISecret, [...trustedAppWindows]) });
 		});
+		const credentials = path.join(app.getPath("userData"), "chatgpt-credentials.json");
+		const store = localMac
+			? require("./mac-chatgpt-store.cjs").macChatGPTStore(credentials, require("electron").safeStorage,
+				app.commandLine.hasSwitch("import-learnharness-login"))
+			: fileStore(credentials);
 		chatgpt = createChatGPT({
-			store: fileStore(path.join(app.getPath("userData"), "chatgpt-credentials.json")),
+			store,
 			openExternal: (target) => shell.openExternal(target),
 			onChange: (value) => {
 				chatgptChild?.send(value);
