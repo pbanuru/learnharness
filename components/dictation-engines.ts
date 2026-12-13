@@ -212,9 +212,11 @@ export async function startDictationSession(config: DictationRunConfig, events: 
 	} else {
 		const keyId = config.engine === "openai" ? "OPENAI_API_KEY" : "GROQ_API_KEY";
 		const response = await fetch("/api/keys", { signal });
-		const body = await response.json() as { keys?: { id: string; present: boolean }[] };
+		const body = await response.json() as { keys?: { id: string; present: boolean }[]; macGroq?: boolean };
 		if (!response.ok || !Array.isArray(body.keys)) throw new Error("Could not check dictation credentials");
-		if (!body.keys.some(key => key.id === keyId && key.present)) throw new DictationSetupError(`Dictation needs ${config.engine === "openai" ? "an OpenAI" : "a Groq"} API key`, "dictation");
+		if (config.engine === "groq" && process.env.LH_LOCAL_MAC === "1") {
+			if (!body.macGroq) throw new DictationSetupError("Groq dictation helper unavailable", "dictation");
+		} else if (!body.keys.some(key => key.id === keyId && key.present)) throw new DictationSetupError(`Dictation needs ${config.engine === "openai" ? "an OpenAI" : "a Groq"} API key`, "dictation");
 	}
 	return batchSession(config, events);
 }

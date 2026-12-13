@@ -45,6 +45,7 @@ export * from "./keys.ts";
 export * from "./search.ts";
 export { authStore, AuthStorageError } from "../store/auth.ts";
 export * from "./settings-body.ts";
+export { macGroqReady } from "./mac-groq.ts";
 export { batchTranscriptionPost } from "./batch-stt.ts";
 export { customSttKeyGet, customSttKeyMutation, clearCustomSttKey } from "./custom-stt-key.ts";
 export { localSttStatusResponse, localSttDownloadResponse, localSttRemoveResponse, transcribeParakeet } from "./local-stt/http.ts";

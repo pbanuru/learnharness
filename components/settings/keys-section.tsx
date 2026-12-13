@@ -640,6 +640,7 @@ export function KeysSection({
 			<SettingsGroup label="Dictation" testid="group-dictation">
 				<DictationEngineSetting />
 				{DICTATION_KEY_ROWS.map(item => {
+					if (process.env.LH_LOCAL_MAC === "1" && item.engine === "groq") return null;
 					const status = item.engine === "deepgram" ? deepgram : statuses.find(value => value.id === item.id) ?? { id: item.id, info: null, present: false, masked: null, source: "none" as const, shadowedByEnv: false };
 					return <KeyTableRow key={item.row} visible={engine === item.engine}
 						label={status.info?.label ?? item.label} docsUrl={status.info?.docsUrl} status={status}
@@ -656,7 +657,9 @@ export function KeysSection({
 					{engine === "deepgram" && <p data-testid="dictation-setup-hint" className="px-1 text-[11px] leading-relaxed text-muted-foreground/70">
 						Create a <a href="https://console.deepgram.com/" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">Deepgram API key</a> with the Member role or higher, then add it above.
 					</p>}
-					{(engine === "openai" || engine === "groq") && <p className="text-[11px] text-muted-foreground/70">Audio is sent to {engine === "openai" ? "OpenAI" : "Groq"} using your API key.</p>}
+					{(engine === "openai" || engine === "groq") && <p className="text-[11px] text-muted-foreground/70">{engine === "groq" && process.env.LH_LOCAL_MAC === "1"
+						? "Audio is sent to Groq when you stop recording. The API key stays in macOS Keychain."
+						: <>Audio is sent to {engine === "openai" ? "OpenAI" : "Groq"} using your API key.</>}</p>}
 				</>}
 			</SettingsGroup>
 			<SettingsGroup label="Search" testid="group-search">

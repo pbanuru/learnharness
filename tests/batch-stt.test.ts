@@ -331,3 +331,35 @@ test("custom credential mutations refuse cross-origin requests and preserve corr
 	assert.equal((await mutation("PUT", { baseUrl: base, key: "secret" })).status, 500);
 	assert.equal(fs.readFileSync(authFile, "utf8"), "{malformed");
 });
+
+test("Mac Groq dictation isolates the helper from app secrets and never falls back to a stored model key", { skip: process.platform !== "darwin" }, async () => {
+	const config = { ...defaults, engine: "groq" } as const;
+	writeSettings({ version: 1, dictation: config });
+	const file = path.join(tmp, ".local/libexec/learnharness-groq");
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const secret = "a".repeat(64);
+	const env = { HOME: tmp, LH_LOCAL_MAC: "1", LH_DESKTOP_SERVER: "1", LH_DESKTOP_API_SECRET: secret, GROQ_API_KEY: "fake" };
+	const previous = Object.keys(env).map(name => [name, process.env[name]] as const);
+	try {
+		Object.assign(process.env, env);
+		assert.equal(os.homedir(), tmp);
+		const run = () => batchTranscriptionPost(recording(config, { headers: { "x-learnharness-desktop": secret } }), "groq", deps());
+		assert.equal((await run()).status, 502);
+		fs.writeFileSync(file, `#!/bin/sh
+set -eu
+if env | grep -qE '^(GROQ_API_KEY|LH_DESKTOP_API_SECRET)='; then exit 1; fi
+[ "$1" = whisper-large-v3-turbo ] && [ "$2" = en ] || exit 1
+[ "$(head -c 4)" = RIFF ]
+printf '%s\\n200' '{"text":"sample"}'
+`, { mode: 0o700 });
+		const res = await run();
+		assert.deepEqual(await res.json(), { text: "sample" });
+		fs.chmodSync(file, 0o755);
+		assert.equal((await run()).status, 502);
+	} finally {
+		for (const [name, value] of previous) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
+});

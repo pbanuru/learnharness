@@ -6,6 +6,7 @@ import { resolveSettings } from "../core/settings-resolution.ts";
 import { readSettings } from "../store/settings.ts";
 import { apiRequestRefusal } from "./desktop-access.ts";
 import { customSttKey } from "./custom-stt-key.ts";
+import { macGroqTranscribe, usesMacGroq } from "./mac-groq.ts";
 import { keyValue } from "./keys.ts";
 import { transcribeParakeet } from "./local-stt/http.ts";
 
@@ -159,19 +160,21 @@ export async function batchTranscriptionPost(request: Request, engine: string, d
 			signal.throwIfAborted();
 			return response({ text });
 		}
-		const key = engine === "custom" ? customSttKey(config.customBaseUrl) : keyValue(engine === "openai" ? "OPENAI_API_KEY" : "GROQ_API_KEY");
+		const localGroq = engine === "groq" && usesMacGroq();
+		const key = localGroq ? undefined : engine === "custom" ? customSttKey(config.customBaseUrl) : keyValue(engine === "openai" ? "OPENAI_API_KEY" : "GROQ_API_KEY");
 		const label = engine === "openai" ? "OpenAI" : engine === "groq" ? "Groq" : "Custom transcription server";
-		if (engine !== "custom" && !key?.trim()) return failure(`${label} dictation needs an API key in Settings.`, 503);
+		if (!localGroq && engine !== "custom" && !key?.trim()) return failure(`${label} dictation needs an API key in Settings.`, 503);
 		const endpoint = engine === "openai" ? "https://api.openai.com/v1/audio/transcriptions"
 			: engine === "groq" ? "https://api.groq.com/openai/v1/audio/transcriptions"
 				: `${config.customBaseUrl}/audio/transcriptions`;
 		const form = new FormData();
-		form.append("file", wav(pcm), "dictation.wav");
+		const audio = wav(pcm);
+		form.append("file", audio, "dictation.wav");
 		form.append("model", engine === "openai" ? "gpt-transcribe" : engine === "groq" ? config.groqModel : config.customModel);
 		form.append("response_format", "json");
 		const languageHint = batchDictationLanguageHint(config.language);
 		if (languageHint) form.append("language", languageHint);
-		const upstream = await deps.fetchFn(endpoint, {
+		const upstream = localGroq ? await macGroqTranscribe(audio, config.groqModel, languageHint, signal) : await deps.fetchFn(endpoint, {
 			method: "POST", redirect: "error", cache: "no-store", signal,
 			headers: key ? { Authorization: `Bearer ${key.trim()}` } : undefined,
 			body: form,
